@@ -444,7 +444,8 @@ func buildHEVCCodecString(vpsNAL []byte) (string, error) {
 		tier = "H"
 	}
 
-	return fmt.Sprintf("%s%d.%s.%s%d.%s", profilePrefix, profileIDC, compatibility, tier, levelIDC, formatConstraintBytes(ptl[5:11])), nil
+	suffix := fmt.Sprintf("%s%d.%s.%s%d.%s", profilePrefix, profileIDC, compatibility, tier, levelIDC, formatConstraintBytes(ptl[5:11]))
+	return "hev1." + suffix, nil
 }
 
 func reverseBits32(value uint32) uint32 {
