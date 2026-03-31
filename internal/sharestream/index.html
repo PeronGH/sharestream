@@ -13,44 +13,65 @@
   <main>
     <p id="status">Checking support…</p>
     <button id="reconnect" hidden>Reconnect</button>
+    <button id="fullscreen" disabled>Fullscreen</button>
     <canvas id="video"></canvas>
   </main>
   <script>
     const statusEl = document.getElementById("status");
     const reconnectEl = document.getElementById("reconnect");
+    const fullscreenEl = document.getElementById("fullscreen");
     const canvasEl = document.getElementById("video");
     const canvasCtx = canvasEl.getContext("2d");
 
     let decoder = null;
     let socket = null;
+    let phase = "idle";
+    let phaseMessage = "Checking support…";
+    let hasFrame = false;
 
     reconnectEl.addEventListener("click", () => {
-      reconnectEl.hidden = true;
       void boot();
+    });
+
+    fullscreenEl.addEventListener("click", async () => {
+      if (!hasFrame) {
+        return;
+      }
+
+      try {
+        if (document.fullscreenElement === canvasEl) {
+          await document.exitFullscreen();
+          return;
+        }
+
+        await canvasEl.requestFullscreen();
+      } catch (error) {
+        setStatus(`Fullscreen failed: ${formatError(error)}`);
+      }
     });
 
     void boot();
 
     async function boot() {
       closeStream();
+      setUIState("checking", "Checking support…");
 
       if (!("VideoDecoder" in window)) {
-        setStatus("This browser does not support WebCodecs VideoDecoder.");
+        setUIState("unsupported", "This browser does not support WebCodecs VideoDecoder.");
         return;
       }
 
       try {
         const status = await fetchStatus();
         if (!status.has_input) {
-          setStatus("Input is not available.");
+          setUIState("idle", "Input is not available.");
         } else if (!status.started) {
-          setStatus("Waiting for stream data…");
+          setUIState("idle", "Waiting for stream data…");
         } else {
-          setStatus(`Connecting (${status.viewer_count} viewer${status.viewer_count === 1 ? "" : "s"})…`);
+          setUIState("idle", `Ready (${status.viewer_count} viewer${status.viewer_count === 1 ? "" : "s"} connected).`);
         }
       } catch (error) {
-        setStatus(`Failed to fetch status: ${formatError(error)}`);
-        reconnectEl.hidden = false;
+        setUIState("error", `Failed to fetch status: ${formatError(error)}`);
         return;
       }
 
@@ -67,12 +88,13 @@
     }
 
     function connectWebSocket() {
+      setUIState("connecting", "Connecting…");
       const protocol = window.location.protocol === "https:" ? "wss" : "ws";
       socket = new WebSocket(`${protocol}://${window.location.host}/ws`);
       socket.binaryType = "arraybuffer";
 
       socket.addEventListener("open", () => {
-        setStatus("Connected.");
+        setUIState("connecting", "Connected.");
       });
 
       socket.addEventListener("message", async (event) => {
@@ -84,19 +106,19 @@
 
           await handleAccessUnit(event.data);
         } catch (error) {
-          setStatus(`Playback failed: ${formatError(error)}`);
-          reconnectEl.hidden = false;
+          if (isIgnorableDecoderError(error)) {
+            return;
+          }
+          setUIState("error", `Playback failed: ${formatError(error)}`);
         }
       });
 
       socket.addEventListener("close", () => {
-        setStatus("Stream disconnected.");
-        reconnectEl.hidden = false;
+        setUIState("ended", "Stream disconnected.");
       });
 
       socket.addEventListener("error", () => {
-        setStatus("WebSocket error.");
-        reconnectEl.hidden = false;
+        setUIState("error", "WebSocket error.");
       });
     }
 
@@ -104,23 +126,20 @@
       switch (message.type) {
         case "init":
           await configureDecoder(message.codec);
-          setStatus("Streaming…");
+          setUIState("streaming", "Streaming…");
           break;
         case "reset":
           resetDecoder();
-          setStatus("Resyncing to latest keyframe…");
+          setUIState("resyncing", "Resyncing to latest keyframe…");
           break;
         case "eof":
-          setStatus("Stream ended.");
-          reconnectEl.hidden = false;
+          setUIState("ended", "Stream ended.");
           break;
         case "error":
-          setStatus(message.message || "Stream error.");
-          reconnectEl.hidden = false;
+          setUIState("error", message.message || "Stream error.");
           break;
         default:
-          setStatus(`Unknown message type: ${message.type}`);
-          reconnectEl.hidden = false;
+          setUIState("error", `Unknown message type: ${message.type}`);
       }
     }
 
@@ -146,8 +165,10 @@
           drawFrame(frame);
         },
         error(error) {
-          setStatus(`Decoder error: ${formatError(error)}`);
-          reconnectEl.hidden = false;
+          if (isIgnorableDecoderError(error)) {
+            return;
+          }
+          setUIState("error", `Decoder error: ${formatError(error)}`);
         },
       });
       decoder.configure({
@@ -187,12 +208,16 @@
         }
 
         canvasCtx.drawImage(frame, 0, 0, canvasEl.width, canvasEl.height);
+        hasFrame = true;
+        renderUI();
       } finally {
         frame.close();
       }
     }
 
     function resetDecoder() {
+      hasFrame = false;
+
       if (!decoder) {
         return;
       }
@@ -215,8 +240,16 @@
       resetDecoder();
     }
 
-    function setStatus(text) {
-      statusEl.textContent = text;
+    function setUIState(nextPhase, message) {
+      phase = nextPhase;
+      phaseMessage = message;
+      renderUI();
+    }
+
+    function renderUI() {
+      statusEl.textContent = phaseMessage;
+      reconnectEl.hidden = !(phase === "idle" || phase === "ended" || phase === "error");
+      fullscreenEl.disabled = !(phase === "streaming" && hasFrame);
     }
 
     function formatError(error) {
@@ -224,6 +257,10 @@
         return error.message;
       }
       return String(error);
+    }
+
+    function isIgnorableDecoderError(error) {
+      return formatError(error).includes("Keyframe is required");
     }
   </script>
 </body>
