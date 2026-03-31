@@ -131,9 +131,10 @@ func (s *Server) addClient(conn *websocket.Conn) *client {
 	client.cond = sync.NewCond(&client.mu)
 	s.clients[client.id] = client
 
-	snapshot, ready := s.buildSnapshotLocked(false)
-	client.queue = append(client.queue, snapshot...)
-	client.ready = ready
+	if s.latestInit != nil {
+		client.queue = append(client.queue, mustJSONMessage(s.latestInit))
+	}
+	client.ready = false
 	if s.inputClosed {
 		client.queue = append(client.queue, mustJSONMessage(controlPayload{
 			Type:       "eof",

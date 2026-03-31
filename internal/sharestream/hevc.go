@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 const (
@@ -38,19 +39,22 @@ type hevcState struct {
 	started       bool
 	lastTimestamp uint64
 	generation    uint64
+	clockStart    time.Time
 }
 
 func newHEVCState() *hevcState {
 	return &hevcState{
 		generation: 1,
+		clockStart: time.Now(),
 	}
 }
 
 func (s *hevcState) nextTimestamp() uint64 {
-	now := uint64(0)
-	if s.lastTimestamp == 0 {
+	now := uint64(time.Since(s.clockStart).Microseconds())
+	if now == 0 {
 		now = 1
-	} else {
+	}
+	if now <= s.lastTimestamp {
 		now = s.lastTimestamp + 1
 	}
 	s.lastTimestamp = now
