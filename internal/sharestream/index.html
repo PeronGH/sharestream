@@ -1,0 +1,589 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>sharestream</title>
+  <style>
+    body { margin: 1rem; font-family: sans-serif; }
+    canvas { display: block; max-width: 100%; height: auto; }
+    pre { white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <main>
+    <p id="status">Checking stream…</p>
+    <button id="reconnect" hidden>Reconnect</button>
+    <canvas id="video"></canvas>
+    <pre id="log" hidden></pre>
+  </main>
+  <script>
+    const statusEl = document.getElementById("status");
+    const reconnectEl = document.getElementById("reconnect");
+    const canvasEl = document.getElementById("video");
+    const logEl = document.getElementById("log");
+    const canvasCtx = canvasEl.getContext("2d");
+
+    let decoder = null;
+    let decoderCodec = "";
+    let streamReader = null;
+    let assembler = null;
+    let lastTimestamp = 0;
+
+    reconnectEl.addEventListener("click", async () => {
+      reconnectEl.hidden = true;
+      await boot();
+    });
+
+    void boot();
+
+    async function boot() {
+      resetDecoder();
+      assembler = new HevcAccessUnitAssembler();
+      lastTimestamp = 0;
+
+      if (!("VideoDecoder" in window)) {
+        setStatus("This browser does not support WebCodecs VideoDecoder.");
+        reconnectEl.hidden = true;
+        return;
+      }
+
+      let status;
+      try {
+        status = await fetchStatus();
+      } catch (error) {
+        setStatus(`Failed to fetch stream status: ${formatError(error)}`);
+        reconnectEl.hidden = false;
+        return;
+      }
+
+      let takeover = false;
+      if (status.in_use) {
+        takeover = window.confirm("The stream is already in use. Taking it will disconnect the current viewer. Continue?");
+        if (!takeover) {
+          setStatus("Stream is already in use.");
+          reconnectEl.hidden = false;
+          reconnectEl.textContent = "Take over stream";
+          return;
+        }
+      }
+
+      reconnectEl.hidden = true;
+      reconnectEl.textContent = "Reconnect";
+
+      try {
+        await openStream(takeover);
+      } catch (error) {
+        setStatus(formatError(error));
+        reconnectEl.hidden = false;
+      }
+    }
+
+    async function fetchStatus() {
+      const response = await fetch("/status", { cache: "no-store" });
+      if (!response.ok) {
+        throw new Error(`status request failed: HTTP ${response.status}`);
+      }
+
+      return response.json();
+    }
+
+    async function openStream(takeover) {
+      const url = takeover ? "/stream?takeover=1" : "/stream";
+      const response = await fetch(url, { cache: "no-store" });
+
+      if (response.status === 409) {
+        throw new Error("Stream is already in use.");
+      }
+
+      if (!response.ok) {
+        throw new Error(`stream request failed: HTTP ${response.status}`);
+      }
+
+      if (!response.body) {
+        throw new Error("ReadableStream is not available for the response body.");
+      }
+
+      setStatus("Streaming…");
+      streamReader = response.body.getReader();
+
+      try {
+        while (true) {
+          const { value, done } = await streamReader.read();
+          if (done) {
+            break;
+          }
+
+          const nalUnits = annexBFeed(value);
+          for (const nalUnit of nalUnits) {
+            const accessUnits = assembler.pushNalUnit(nalUnit);
+            for (const accessUnit of accessUnits) {
+              await decodeAccessUnit(accessUnit);
+            }
+          }
+        }
+
+        for (const nalUnit of annexBFlush()) {
+          const accessUnits = assembler.pushNalUnit(nalUnit);
+          for (const accessUnit of accessUnits) {
+            await decodeAccessUnit(accessUnit);
+          }
+        }
+
+        for (const accessUnit of assembler.flush()) {
+          await decodeAccessUnit(accessUnit);
+        }
+
+        setStatus("Stream ended.");
+      } catch (error) {
+        setStatus(`Stream closed: ${formatError(error)}`);
+      } finally {
+        if (streamReader) {
+          try {
+            await streamReader.cancel();
+          } catch {
+          }
+          streamReader = null;
+        }
+        reconnectEl.hidden = false;
+      }
+    }
+
+    function resetDecoder() {
+      if (streamReader) {
+        try {
+          streamReader.cancel();
+        } catch {
+        }
+        streamReader = null;
+      }
+
+      if (decoder) {
+        try {
+          decoder.close();
+        } catch {
+        }
+      }
+
+      decoder = null;
+      decoderCodec = "";
+    }
+
+    async function decodeAccessUnit(accessUnit) {
+      if (!assembler.hasParameterSets()) {
+        return;
+      }
+
+      if (!decoder) {
+        const config = await buildDecoderConfig();
+        if (!config) {
+          return;
+        }
+
+        decoder = new VideoDecoder({
+          output(frame) {
+            drawFrame(frame);
+          },
+          error(error) {
+            setStatus(`Decoder error: ${formatError(error)}`);
+            reconnectEl.hidden = false;
+          },
+        });
+        decoder.configure(config);
+        decoderCodec = config.codec;
+      }
+
+      if (!accessUnit.key && decoder.decodeQueueSize === 0 && lastTimestamp === 0) {
+        return;
+      }
+
+      const timestamp = nextTimestamp();
+      const chunk = new EncodedVideoChunk({
+        type: accessUnit.key ? "key" : "delta",
+        timestamp,
+        data: accessUnit.data,
+      });
+
+      try {
+        decoder.decode(chunk);
+      } catch (error) {
+        log(`decode failed (${decoderCodec}): ${formatError(error)}`);
+      }
+    }
+
+    async function buildDecoderConfig() {
+      const codecCandidates = assembler.codecCandidates();
+      for (const codec of codecCandidates) {
+        try {
+          const support = await VideoDecoder.isConfigSupported({
+            codec,
+            hardwareAcceleration: "prefer-hardware",
+            optimizeForLatency: true,
+          });
+          if (support.supported) {
+            log(`Using codec ${codec}`);
+            return {
+              codec,
+              hardwareAcceleration: "prefer-hardware",
+              optimizeForLatency: true,
+            };
+          }
+        } catch (error) {
+          log(`Codec check failed for ${codec}: ${formatError(error)}`);
+        }
+      }
+
+      setStatus("HEVC via WebCodecs is not supported by this browser.");
+      reconnectEl.hidden = false;
+      return null;
+    }
+
+    function drawFrame(frame) {
+      try {
+        if (canvasEl.width !== frame.displayWidth || canvasEl.height !== frame.displayHeight) {
+          canvasEl.width = frame.displayWidth;
+          canvasEl.height = frame.displayHeight;
+        }
+
+        canvasCtx.drawImage(frame, 0, 0, canvasEl.width, canvasEl.height);
+      } finally {
+        frame.close();
+      }
+    }
+
+    function nextTimestamp() {
+      let timestamp = Math.round(performance.now() * 1000);
+      if (timestamp <= lastTimestamp) {
+        timestamp = lastTimestamp + 1;
+      }
+
+      lastTimestamp = timestamp;
+      return timestamp;
+    }
+
+    function setStatus(text) {
+      statusEl.textContent = text;
+    }
+
+    function log(text) {
+      logEl.hidden = false;
+      logEl.textContent += `${text}\n`;
+    }
+
+    function formatError(error) {
+      if (error instanceof Error) {
+        return error.message;
+      }
+
+      return String(error);
+    }
+
+    let annexBBuffer = new Uint8Array(0);
+
+    function annexBFeed(chunk) {
+      annexBBuffer = concatBytes(annexBBuffer, chunk);
+      const startCodes = [];
+      for (let i = 0; i + 3 < annexBBuffer.length; i++) {
+        if (annexBBuffer[i] !== 0 || annexBBuffer[i + 1] !== 0) {
+          continue;
+        }
+
+        if (annexBBuffer[i + 2] === 1) {
+          startCodes.push({ index: i, length: 3 });
+          i += 2;
+          continue;
+        }
+
+        if (annexBBuffer[i + 2] === 0 && annexBBuffer[i + 3] === 1) {
+          startCodes.push({ index: i, length: 4 });
+          i += 3;
+        }
+      }
+
+      if (startCodes.length < 2) {
+        if (startCodes.length === 1 && startCodes[0].index > 0) {
+          annexBBuffer = annexBBuffer.slice(startCodes[0].index);
+        }
+        return [];
+      }
+
+      const nalUnits = [];
+      for (let i = 0; i < startCodes.length - 1; i++) {
+        const start = startCodes[i];
+        const next = startCodes[i + 1];
+        const nal = annexBBuffer.slice(start.index + start.length, next.index);
+        if (nal.length > 0) {
+          nalUnits.push(nal);
+        }
+      }
+
+      const last = startCodes[startCodes.length - 1];
+      annexBBuffer = annexBBuffer.slice(last.index);
+      return nalUnits;
+    }
+
+    function annexBFlush() {
+      if (annexBBuffer.length === 0) {
+        return [];
+      }
+
+      let start = -1;
+      let startLength = 0;
+      for (let i = 0; i + 3 < annexBBuffer.length; i++) {
+        if (annexBBuffer[i] !== 0 || annexBBuffer[i + 1] !== 0) {
+          continue;
+        }
+
+        if (annexBBuffer[i + 2] === 1) {
+          start = i;
+          startLength = 3;
+          break;
+        }
+
+        if (annexBBuffer[i + 2] === 0 && annexBBuffer[i + 3] === 1) {
+          start = i;
+          startLength = 4;
+          break;
+        }
+      }
+
+      const remaining = annexBBuffer;
+      annexBBuffer = new Uint8Array(0);
+      if (start < 0) {
+        return [];
+      }
+
+      const nal = remaining.slice(start + startLength);
+      return nal.length > 0 ? [nal] : [];
+    }
+
+    class HevcAccessUnitAssembler {
+      constructor() {
+        this.pendingPrefix = [];
+        this.current = [];
+        this.currentHasVcl = false;
+        this.currentIsKey = false;
+        this.latestVps = null;
+        this.latestSps = null;
+        this.latestPps = null;
+      }
+
+      pushNalUnit(nalUnit) {
+        const outputs = [];
+        const nalType = hevcNalType(nalUnit);
+
+        this.cacheParameterSet(nalType, nalUnit);
+
+        if (isHevcVcl(nalType)) {
+          const firstSlice = firstSliceSegmentInPicFlag(nalUnit);
+          if (firstSlice) {
+            if (this.currentHasVcl) {
+              outputs.push(this.emitCurrent());
+            }
+            this.current = this.pendingPrefix.splice(0);
+            this.currentHasVcl = false;
+            this.currentIsKey = false;
+          } else if (!this.currentHasVcl && this.current.length === 0) {
+            this.current = this.pendingPrefix.splice(0);
+          }
+
+          this.current.push(nalUnit);
+          this.currentHasVcl = true;
+          if (nalType >= 16 && nalType <= 23) {
+            this.currentIsKey = true;
+          }
+
+          return outputs.filter(Boolean);
+        }
+
+        if (isHevcPrefixNal(nalType)) {
+          if (this.currentHasVcl) {
+            outputs.push(this.emitCurrent());
+          }
+          this.pendingPrefix.push(nalUnit);
+          return outputs.filter(Boolean);
+        }
+
+        if (this.currentHasVcl) {
+          this.current.push(nalUnit);
+        } else {
+          this.pendingPrefix.push(nalUnit);
+        }
+
+        return outputs.filter(Boolean);
+      }
+
+      flush() {
+        if (!this.currentHasVcl) {
+          return [];
+        }
+
+        const accessUnit = this.emitCurrent();
+        return accessUnit ? [accessUnit] : [];
+      }
+
+      hasParameterSets() {
+        return this.latestVps && this.latestSps && this.latestPps;
+      }
+
+      codecCandidates() {
+        if (!this.latestVps) {
+          return [];
+        }
+
+        try {
+          const suffix = buildHevcCodecSuffix(this.latestVps);
+          return [`hev1.${suffix}`, `hvc1.${suffix}`];
+        } catch (error) {
+          log(`Failed to derive codec string: ${formatError(error)}`);
+          return [];
+        }
+      }
+
+      cacheParameterSet(nalType, nalUnit) {
+        switch (nalType) {
+          case 32:
+            this.latestVps = nalUnit;
+            break;
+          case 33:
+            this.latestSps = nalUnit;
+            break;
+          case 34:
+            this.latestPps = nalUnit;
+            break;
+        }
+      }
+
+      emitCurrent() {
+        const units = this.current;
+        this.current = [];
+        this.currentHasVcl = false;
+
+        if (units.length === 0) {
+          this.currentIsKey = false;
+          return null;
+        }
+
+        const key = this.currentIsKey;
+        this.currentIsKey = false;
+
+        const outputUnits = [];
+        if (key && this.hasParameterSets()) {
+          if (!containsNalType(units, 32)) {
+            outputUnits.push(this.latestVps);
+          }
+          if (!containsNalType(units, 33)) {
+            outputUnits.push(this.latestSps);
+          }
+          if (!containsNalType(units, 34)) {
+            outputUnits.push(this.latestPps);
+          }
+        }
+        outputUnits.push(...units);
+
+        return {
+          key,
+          data: packAnnexB(outputUnits),
+        };
+      }
+    }
+
+    function hevcNalType(nalUnit) {
+      return (nalUnit[0] >> 1) & 0x3f;
+    }
+
+    function isHevcVcl(nalType) {
+      return nalType >= 0 && nalType <= 31;
+    }
+
+    function isHevcPrefixNal(nalType) {
+      return nalType === 32 || nalType === 33 || nalType === 34 || nalType === 35 || nalType === 39;
+    }
+
+    function firstSliceSegmentInPicFlag(nalUnit) {
+      const rbsp = removeEmulationPreventionBytes(nalUnit.subarray(2));
+      return rbsp.length > 0 && (rbsp[0] & 0x80) !== 0;
+    }
+
+    function containsNalType(units, nalType) {
+      return units.some((unit) => hevcNalType(unit) === nalType);
+    }
+
+    function packAnnexB(units) {
+      const total = units.reduce((size, unit) => size + 4 + unit.length, 0);
+      const packed = new Uint8Array(total);
+      let offset = 0;
+      for (const unit of units) {
+        packed[offset++] = 0;
+        packed[offset++] = 0;
+        packed[offset++] = 0;
+        packed[offset++] = 1;
+        packed.set(unit, offset);
+        offset += unit.length;
+      }
+      return packed;
+    }
+
+    function removeEmulationPreventionBytes(bytes) {
+      const output = [];
+      for (let i = 0; i < bytes.length; i++) {
+        if (i >= 2 && bytes[i] === 0x03 && bytes[i - 1] === 0x00 && bytes[i - 2] === 0x00) {
+          continue;
+        }
+        output.push(bytes[i]);
+      }
+      return Uint8Array.from(output);
+    }
+
+    function buildHevcCodecSuffix(vpsNalUnit) {
+      const rbsp = removeEmulationPreventionBytes(vpsNalUnit.subarray(2));
+      if (rbsp.length < 16) {
+        throw new Error("VPS is too short to derive the HEVC codec string.");
+      }
+
+      const ptl = rbsp.subarray(4, 16);
+      const profileSpace = (ptl[0] >> 6) & 0x03;
+      const tierFlag = (ptl[0] >> 5) & 0x01;
+      const profileIdc = ptl[0] & 0x1f;
+      const compatibilityValue = reverseBits32(
+        ((ptl[1] << 24) | (ptl[2] << 16) | (ptl[3] << 8) | ptl[4]) >>> 0,
+      );
+      const levelIdc = ptl[11];
+
+      const profilePrefix = ["", "A", "B", "C"][profileSpace] ?? "";
+      const compatibility = compatibilityValue.toString(16).toUpperCase();
+      const tier = tierFlag ? "H" : "L";
+      const constraints = formatConstraintBytes(ptl.subarray(5, 11));
+
+      return `${profilePrefix}${profileIdc}.${compatibility}.${tier}${levelIdc}.${constraints}`;
+    }
+
+    function reverseBits32(value) {
+      let reversed = value >>> 0;
+      reversed = ((reversed & 0x55555555) << 1) | ((reversed >>> 1) & 0x55555555);
+      reversed = ((reversed & 0x33333333) << 2) | ((reversed >>> 2) & 0x33333333);
+      reversed = ((reversed & 0x0F0F0F0F) << 4) | ((reversed >>> 4) & 0x0F0F0F0F);
+      reversed = ((reversed & 0x00FF00FF) << 8) | ((reversed >>> 8) & 0x00FF00FF);
+      reversed = ((reversed << 16) | (reversed >>> 16)) >>> 0;
+      return reversed;
+    }
+
+    function formatConstraintBytes(bytes) {
+      let end = bytes.length;
+      while (end > 0 && bytes[end - 1] === 0) {
+        end--;
+      }
+
+      const trimmed = end === 0 ? [0] : Array.from(bytes.slice(0, end));
+      return trimmed.map((byte) => byte.toString(16).toUpperCase().padStart(2, "0")).join(".");
+    }
+
+    function concatBytes(a, b) {
+      const combined = new Uint8Array(a.length + b.length);
+      combined.set(a, 0);
+      combined.set(b, a.length);
+      return combined;
+    }
+  </script>
+</body>
+</html>
