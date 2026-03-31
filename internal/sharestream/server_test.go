@@ -1,6 +1,7 @@
 package sharestream
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"log"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 func TestIndexServesEmbeddedPage(t *testing.T) {
@@ -37,149 +40,139 @@ func TestIndexServesEmbeddedPage(t *testing.T) {
 }
 
 func TestStatusReportsIdleState(t *testing.T) {
-	server := NewServer(strings.NewReader(""), log.New(io.Discard, "", 0))
+	reader, writer := io.Pipe()
+	defer writer.Close()
+
+	server := NewServer(reader, log.New(io.Discard, "", 0))
 	testServer := httptest.NewServer(server)
 	defer testServer.Close()
 
 	status := fetchStatus(t, testServer.URL)
-	if status.InUse {
-		t.Fatalf("status.in_use = true, want false")
+	if !status.HasInput {
+		t.Fatalf("status.has_input = false, want true")
+	}
+	if status.ViewerCount != 0 {
+		t.Fatalf("status.viewer_count = %d, want 0", status.ViewerCount)
+	}
+	if status.Started {
+		t.Fatalf("status.started = true, want false")
 	}
 }
 
-func TestStreamForwardsInputBytes(t *testing.T) {
+func TestWebSocketReceivesInitAndAccessUnit(t *testing.T) {
 	reader, writer := io.Pipe()
 	server := NewServer(reader, log.New(io.Discard, "", 0))
 	testServer := httptest.NewServer(server)
 	defer testServer.Close()
 
-	response, err := http.Get(testServer.URL + "/stream")
-	if err != nil {
-		t.Fatalf("GET /stream error = %v", err)
-	}
-	defer response.Body.Close()
+	conn := dialWebSocket(t, testServer.URL)
+	defer conn.Close(websocket.StatusNormalClosure, "")
 
-	payload := []byte{0, 0, 0, 1, 0x26, 0x01, 0x02, 0x03}
 	go func() {
-		_, _ = writer.Write(payload)
+		stream := packAnnexB([][]byte{
+			fakeNAL(32, makeVPSPayload()),
+			fakeNAL(33, []byte{0x03, 0x04}),
+			fakeNAL(34, []byte{0x05, 0x06}),
+			fakeVCLNAL(19, true, []byte{0x07, 0x08}),
+		})
+		_, _ = writer.Write(stream)
 		_ = writer.Close()
 	}()
 
-	got, err := io.ReadAll(response.Body)
-	if err != nil {
-		t.Fatalf("ReadAll(/stream) error = %v", err)
+	msgType, payload := readMessage(t, conn)
+	if msgType != websocket.MessageText {
+		t.Fatalf("first message type = %v, want text", msgType)
 	}
 
-	if string(got) != string(payload) {
-		t.Fatalf("stream bytes = %v, want %v", got, payload)
+	var init initPayload
+	if err := json.Unmarshal(payload, &init); err != nil {
+		t.Fatalf("unmarshal init: %v", err)
 	}
-}
-
-func TestSecondStreamWithoutTakeoverReturnsConflict(t *testing.T) {
-	reader, writer := io.Pipe()
-	defer writer.Close()
-
-	server := NewServer(reader, log.New(io.Discard, "", 0))
-	testServer := httptest.NewServer(server)
-	defer testServer.Close()
-
-	firstResponse, err := http.Get(testServer.URL + "/stream")
-	if err != nil {
-		t.Fatalf("first GET /stream error = %v", err)
+	if init.Type != "init" {
+		t.Fatalf("init.Type = %q, want init", init.Type)
 	}
-	defer firstResponse.Body.Close()
-
-	secondResponse, err := http.Get(testServer.URL + "/stream")
-	if err != nil {
-		t.Fatalf("second GET /stream error = %v", err)
+	if init.Codec == "" {
+		t.Fatalf("init.Codec = empty")
 	}
-	defer secondResponse.Body.Close()
 
-	if secondResponse.StatusCode != http.StatusConflict {
-		t.Fatalf("second GET /stream status = %d, want 409", secondResponse.StatusCode)
+	msgType, payload = readMessage(t, conn)
+	if msgType != websocket.MessageBinary {
+		t.Fatalf("second message type = %v, want binary", msgType)
+	}
+	if len(payload) <= 9 {
+		t.Fatalf("binary payload too short: %d", len(payload))
 	}
 }
 
-func TestTakeoverReplacesActiveViewer(t *testing.T) {
+func TestMultipleClientsReceiveStream(t *testing.T) {
 	reader, writer := io.Pipe()
 	server := NewServer(reader, log.New(io.Discard, "", 0))
 	testServer := httptest.NewServer(server)
 	defer testServer.Close()
 
-	firstResponse, err := http.Get(testServer.URL + "/stream")
-	if err != nil {
-		t.Fatalf("first GET /stream error = %v", err)
-	}
-	defer firstResponse.Body.Close()
+	conn1 := dialWebSocket(t, testServer.URL)
+	defer conn1.Close(websocket.StatusNormalClosure, "")
+	conn2 := dialWebSocket(t, testServer.URL)
+	defer conn2.Close(websocket.StatusNormalClosure, "")
 
-	secondResponse, err := http.Get(testServer.URL + "/stream?takeover=1")
-	if err != nil {
-		t.Fatalf("takeover GET /stream error = %v", err)
-	}
-	defer secondResponse.Body.Close()
-
-	payload := []byte{0, 0, 0, 1, 0x40, 0x01}
 	go func() {
-		_, _ = writer.Write(payload)
+		stream := packAnnexB([][]byte{
+			fakeNAL(32, makeVPSPayload()),
+			fakeNAL(33, []byte{0x03, 0x04}),
+			fakeNAL(34, []byte{0x05, 0x06}),
+			fakeVCLNAL(19, true, []byte{0x07, 0x08}),
+		})
+		_, _ = writer.Write(stream)
 		_ = writer.Close()
 	}()
 
-	got, err := io.ReadAll(secondResponse.Body)
-	if err != nil {
-		t.Fatalf("ReadAll(second stream) error = %v", err)
-	}
+	readInitAndFrame(t, conn1)
+	readInitAndFrame(t, conn2)
 
-	if string(got) != string(payload) {
-		t.Fatalf("second stream bytes = %v, want %v", got, payload)
+	status := fetchStatus(t, testServer.URL)
+	if status.ViewerCount != 2 {
+		t.Fatalf("viewer_count = %d, want 2", status.ViewerCount)
 	}
+}
 
-	firstRead := make(chan error, 1)
+func TestStdinIsDrainedWithoutClients(t *testing.T) {
+	reader, writer := io.Pipe()
+	server := NewServer(reader, log.New(io.Discard, "", 0))
+	testServer := httptest.NewServer(server)
+	defer testServer.Close()
+
+	done := make(chan struct{})
 	go func() {
-		buffer := make([]byte, 1)
-		_, readErr := firstResponse.Body.Read(buffer)
-		firstRead <- readErr
+		stream := packAnnexB([][]byte{
+			fakeNAL(32, makeVPSPayload()),
+			fakeNAL(33, []byte{0x03, 0x04}),
+			fakeNAL(34, []byte{0x05, 0x06}),
+			fakeVCLNAL(19, true, []byte{0x07, 0x08}),
+		})
+		_, _ = writer.Write(stream)
+		_ = writer.Close()
+		close(done)
 	}()
 
 	select {
-	case err := <-firstRead:
-		if err == nil {
-			t.Fatalf("first stream stayed open after takeover")
-		}
+	case <-done:
 	case <-time.After(2 * time.Second):
-		t.Fatalf("first stream did not close after takeover")
-	}
-}
-
-func TestStatusReturnsIdleAfterDisconnect(t *testing.T) {
-	reader, writer := io.Pipe()
-	defer writer.Close()
-
-	server := NewServer(reader, log.New(io.Discard, "", 0))
-	testServer := httptest.NewServer(server)
-	defer testServer.Close()
-
-	response, err := http.Get(testServer.URL + "/stream")
-	if err != nil {
-		t.Fatalf("GET /stream error = %v", err)
-	}
-
-	if err := response.Body.Close(); err != nil {
-		t.Fatalf("Body.Close() error = %v", err)
+		t.Fatalf("stdin write blocked without clients")
 	}
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		status := fetchStatus(t, testServer.URL)
-		if !status.InUse {
+		if status.Started {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	t.Fatalf("status stayed in use after disconnect")
+	t.Fatalf("status.started stayed false after draining stdin")
 }
 
-func fetchStatus(t *testing.T, baseURL string) streamStatus {
+func fetchStatus(t *testing.T, baseURL string) statusPayload {
 	t.Helper()
 
 	response, err := http.Get(baseURL + "/status")
@@ -188,7 +181,7 @@ func fetchStatus(t *testing.T, baseURL string) streamStatus {
 	}
 	defer response.Body.Close()
 
-	var status streamStatus
+	var status statusPayload
 	if err := json.NewDecoder(response.Body).Decode(&status); err != nil {
 		t.Fatalf("Decode(/status) error = %v", err)
 	}
@@ -196,6 +189,69 @@ func fetchStatus(t *testing.T, baseURL string) streamStatus {
 	return status
 }
 
-type streamStatus struct {
-	InUse bool `json:"in_use"`
+func dialWebSocket(t *testing.T, baseURL string) *websocket.Conn {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	conn, _, err := websocket.Dial(ctx, strings.Replace(baseURL, "http", "ws", 1)+"/ws", nil)
+	if err != nil {
+		t.Fatalf("websocket dial failed: %v", err)
+	}
+
+	return conn
+}
+
+func readMessage(t *testing.T, conn *websocket.Conn) (websocket.MessageType, []byte) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	msgType, payload, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("conn.Read() error = %v", err)
+	}
+
+	return msgType, payload
+}
+
+func readInitAndFrame(t *testing.T, conn *websocket.Conn) {
+	t.Helper()
+
+	msgType, payload := readMessage(t, conn)
+	if msgType != websocket.MessageText {
+		t.Fatalf("first message type = %v, want text", msgType)
+	}
+	var init initPayload
+	if err := json.Unmarshal(payload, &init); err != nil {
+		t.Fatalf("unmarshal init: %v", err)
+	}
+
+	msgType, _ = readMessage(t, conn)
+	if msgType != websocket.MessageBinary {
+		t.Fatalf("second message type = %v, want binary", msgType)
+	}
+}
+
+func makeVPSPayload() []byte {
+	return []byte{
+		0x01,
+		0x02,
+		0x03,
+		0x04,
+		0x1E,
+		0x60,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x5D,
+	}
 }

@@ -1,47 +1,70 @@
 package sharestream
 
 import (
-	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"log"
-	"net"
 	"net/http"
 	"sync"
+	"time"
+
+	"github.com/coder/websocket"
 )
 
-var (
-	errInputClosed = errors.New("input stream is closed")
-	errStreamInUse = errors.New("stream already in use")
+const (
+	defaultClientQueue = 64
+	writeTimeout       = 3 * time.Second
 )
 
 type Server struct {
 	stdin  io.Reader
 	logger *log.Logger
 
-	mu       sync.Mutex
-	cond     *sync.Cond
-	active   *streamSession
-	reserved bool
-	inputErr error
-	nextID   uint64
+	mu             sync.RWMutex
+	clients        map[uint64]*client
+	nextClientID   uint64
+	started        bool
+	inputClosed    bool
+	inputErr       error
+	latestInit     *initPayload
+	latestRestart  *accessUnit
+	state          *hevcState
+	maxClientQueue int
 }
 
-type streamSession struct {
-	id    uint64
-	conn  net.Conn
-	rw    *bufio.ReadWriter
-	done  chan struct{}
-	close sync.Once
+type statusPayload struct {
+	HasInput    bool `json:"has_input"`
+	ViewerCount int  `json:"viewer_count"`
+	Started     bool `json:"started"`
+}
+
+type outboundMessage struct {
+	typ  websocket.MessageType
+	data []byte
+}
+
+type client struct {
+	id     uint64
+	conn   *websocket.Conn
+	server *Server
+
+	mu     sync.Mutex
+	cond   *sync.Cond
+	queue  []outboundMessage
+	closed bool
+	ready  bool
 }
 
 func NewServer(stdin io.Reader, logger *log.Logger) *Server {
 	server := &Server{
-		stdin:  stdin,
-		logger: logger,
+		stdin:          stdin,
+		logger:         logger,
+		clients:        make(map[uint64]*client),
+		state:          newHEVCState(),
+		maxClientQueue: defaultClientQueue,
 	}
-	server.cond = sync.NewCond(&server.mu)
 
 	go server.runPump()
 
@@ -51,203 +74,195 @@ func NewServer(stdin io.Reader, logger *log.Logger) *Server {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/":
-		s.serveIndex(w, r)
+		s.serveIndex(w)
 	case "/status":
-		s.serveStatus(w, r)
-	case "/stream":
-		s.serveStream(w, r)
+		s.serveStatus(w)
+	case "/ws":
+		s.serveWebSocket(w, r)
 	default:
 		http.NotFound(w, r)
 	}
 }
 
-func (s *Server) serveIndex(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) serveIndex(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write(indexHTML)
 }
 
-func (s *Server) serveStatus(w http.ResponseWriter, _ *http.Request) {
-	s.mu.Lock()
-	inUse := s.active != nil || s.reserved
-	s.mu.Unlock()
+func (s *Server) serveStatus(w http.ResponseWriter) {
+	s.mu.RLock()
+	payload := statusPayload{
+		HasInput:    !s.inputClosed && s.inputErr == nil,
+		ViewerCount: len(s.clients),
+		Started:     s.started,
+	}
+	s.mu.RUnlock()
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	_ = json.NewEncoder(w).Encode(struct {
-		InUse bool `json:"in_use"`
-	}{
-		InUse: inUse,
-	})
+	_ = json.NewEncoder(w).Encode(payload)
 }
 
-func (s *Server) serveStream(w http.ResponseWriter, r *http.Request) {
-	takeover := r.URL.Query().Get("takeover") == "1"
-	oldSession, err := s.reserveStream(takeover)
+func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request) {
+	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
-		status := http.StatusServiceUnavailable
-		if errors.Is(err, errStreamInUse) {
-			status = http.StatusConflict
-		}
-		http.Error(w, err.Error(), status)
 		return
 	}
 
-	hijacker, ok := w.(http.Hijacker)
-	if !ok {
-		s.cancelReservation()
-		http.Error(w, "stream hijacking is not supported", http.StatusInternalServerError)
-		return
-	}
+	client := s.addClient(conn)
+	go client.run()
 
-	conn, rw, err := hijacker.Hijack()
-	if err != nil {
-		s.cancelReservation()
-		http.Error(w, "failed to hijack stream connection", http.StatusInternalServerError)
-		return
-	}
-
-	session := &streamSession{
-		id:   s.nextSessionID(),
-		conn: conn,
-		rw:   rw,
-		done: make(chan struct{}),
-	}
-
-	if err := writeStreamHeaders(rw.Writer); err != nil {
-		session.closeSession()
-		s.cancelReservation()
-		return
-	}
-	if err := rw.Flush(); err != nil {
-		session.closeSession()
-		s.cancelReservation()
-		return
-	}
-
-	s.activateSession(session)
-
-	if oldSession != nil {
-		if s.logger != nil {
-			s.logger.Printf("stream %d took over stream %d", session.id, oldSession.id)
-		}
-		oldSession.closeSession()
-	}
-
-	go func() {
-		buffer := make([]byte, 1)
-		_, _ = session.conn.Read(buffer)
-		session.closeSession()
-	}()
-
-	<-session.done
-	s.releaseSession(session)
+	ctx := conn.CloseRead(r.Context())
+	<-ctx.Done()
+	client.close()
 }
 
-func (s *Server) reserveStream(takeover bool) (*streamSession, error) {
+func (s *Server) addClient(conn *websocket.Conn) *client {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.inputErr != nil {
-		return nil, errInputClosed
+	s.nextClientID++
+	client := &client{
+		id:     s.nextClientID,
+		conn:   conn,
+		server: s,
+	}
+	client.cond = sync.NewCond(&client.mu)
+	s.clients[client.id] = client
+
+	snapshot, ready := s.buildSnapshotLocked(false)
+	client.queue = append(client.queue, snapshot...)
+	client.ready = ready
+	if s.inputClosed {
+		client.queue = append(client.queue, mustJSONMessage(controlPayload{
+			Type:       "eof",
+			Generation: s.state.generation,
+		}))
+		client.closed = true
 	}
 
-	if (s.active != nil || s.reserved) && !takeover {
-		return nil, errStreamInUse
+	return client
+}
+
+func (s *Server) removeClient(id uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	delete(s.clients, id)
+}
+
+func (s *Server) snapshotClients() []*client {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	clients := make([]*client, 0, len(s.clients))
+	for _, client := range s.clients {
+		clients = append(clients, client)
 	}
-
-	oldSession := s.active
-	s.active = nil
-	s.reserved = true
-
-	return oldSession, nil
-}
-
-func (s *Server) activateSession(session *streamSession) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	s.active = session
-	s.reserved = false
-	s.cond.Broadcast()
-}
-
-func (s *Server) cancelReservation() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	s.reserved = false
-	s.cond.Broadcast()
-}
-
-func (s *Server) releaseSession(session *streamSession) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if s.active == session {
-		s.active = nil
-		s.cond.Broadcast()
-	}
-}
-
-func (s *Server) nextSessionID() uint64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	s.nextID++
-	return s.nextID
+	return clients
 }
 
 func (s *Server) runPump() {
 	buffer := make([]byte, 64*1024)
 
 	for {
-		if s.waitForActiveSession() == nil {
-			return
-		}
-
-		count, err := s.stdin.Read(buffer)
-		if count > 0 {
-			s.writeToActive(buffer[:count])
+		n, err := s.stdin.Read(buffer)
+		if n > 0 {
+			if parseErr := s.handleInput(buffer[:n]); parseErr != nil {
+				s.failInput(parseErr)
+				return
+			}
 		}
 
 		if err != nil {
+			if errors.Is(err, io.EOF) {
+				if flushErr := s.handleFlush(); flushErr != nil {
+					s.failInput(flushErr)
+					return
+				}
+			}
 			s.failInput(err)
 			return
 		}
 	}
 }
 
-func (s *Server) waitForActiveSession() *streamSession {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	for s.active == nil && s.inputErr == nil {
-		s.cond.Wait()
+func (s *Server) handleInput(chunk []byte) error {
+	units, err := s.state.pushChunk(chunk)
+	if err != nil {
+		return err
 	}
 
-	return s.active
+	return s.processAccessUnits(units)
 }
 
-func (s *Server) writeToActive(chunk []byte) {
+func (s *Server) handleFlush() error {
+	units, err := s.state.flush()
+	if err != nil {
+		return err
+	}
+
+	return s.processAccessUnits(units)
+}
+
+func (s *Server) processAccessUnits(rawUnits []accessUnit) error {
+	if len(rawUnits) == 0 {
+		return nil
+	}
+
 	s.mu.Lock()
-	session := s.active
+	if init := s.state.currentInit(); init != nil {
+		s.latestInit = init
+	}
+
+	for _, unit := range rawUnits {
+		s.started = true
+		if unit.key {
+			restart := unit
+			s.latestRestart = &restart
+		}
+	}
 	s.mu.Unlock()
 
-	if session == nil {
-		return
-	}
+	s.broadcast(rawUnits)
+	return nil
+}
 
-	if _, err := session.rw.Write(chunk); err != nil {
-		session.closeSession()
-		s.releaseSession(session)
-		return
+func (s *Server) broadcast(units []accessUnit) {
+	clients := s.snapshotClients()
+	for _, unit := range units {
+		message := makeAccessUnitMessage(unit)
+		normalSnapshot, normalReady := s.currentSnapshot(false)
+		resyncSnapshot, resyncReady := s.currentSnapshot(true)
+		for _, client := range clients {
+			client.pushAccessUnit(message, unit.key, normalSnapshot, normalReady, resyncSnapshot, resyncReady, s.maxClientQueue)
+		}
 	}
+}
 
-	if err := session.rw.Flush(); err != nil {
-		session.closeSession()
-		s.releaseSession(session)
+func (s *Server) currentSnapshot(includeReset bool) ([]outboundMessage, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	return s.buildSnapshotLocked(includeReset)
+}
+
+func (s *Server) buildSnapshotLocked(includeReset bool) ([]outboundMessage, bool) {
+	messages := make([]outboundMessage, 0, 3)
+	if includeReset {
+		messages = append(messages, mustJSONMessage(controlPayload{
+			Type:       "reset",
+			Generation: s.state.generation,
+		}))
 	}
+	if s.latestInit != nil {
+		messages = append(messages, mustJSONMessage(s.latestInit))
+	}
+	if s.latestRestart != nil {
+		messages = append(messages, makeAccessUnitMessage(*s.latestRestart))
+	}
+	return messages, s.latestInit != nil && s.latestRestart != nil
 }
 
 func (s *Server) failInput(err error) {
@@ -256,48 +271,148 @@ func (s *Server) failInput(err error) {
 	}
 
 	s.mu.Lock()
+	s.inputClosed = true
 	s.inputErr = err
-	session := s.active
-	s.active = nil
-	s.reserved = false
-	s.cond.Broadcast()
+	messageType := "eof"
+	messageText := ""
+	if !errors.Is(err, io.EOF) {
+		messageType = "error"
+		messageText = err.Error()
+	}
+	payload := mustJSONMessage(controlPayload{
+		Type:       messageType,
+		Generation: s.state.generation,
+		Message:    messageText,
+	})
+
+	clients := make([]*client, 0, len(s.clients))
+	for _, client := range s.clients {
+		clients = append(clients, client)
+	}
 	s.mu.Unlock()
 
-	if session != nil {
-		session.closeSession()
+	for _, client := range clients {
+		client.enqueueAndClose(payload)
 	}
 }
 
-func (s *streamSession) closeSession() {
-	s.close.Do(func() {
-		_ = s.conn.Close()
-		close(s.done)
-	})
+func makeAccessUnitMessage(unit accessUnit) outboundMessage {
+	return outboundMessage{
+		typ:  websocket.MessageBinary,
+		data: encodeAccessUnitMessage(unit),
+	}
 }
 
-func writeStreamHeaders(writer *bufio.Writer) error {
-	_, err := writer.WriteString(stringsJoin(
-		"HTTP/1.1 200 OK\r\n",
-		"Content-Type: application/octet-stream\r\n",
-		"Cache-Control: no-store\r\n",
-		"Pragma: no-cache\r\n",
-		"X-Content-Type-Options: nosniff\r\n",
-		"Connection: close\r\n",
-		"\r\n",
-	))
-	return err
+func mustJSONMessage(payload any) outboundMessage {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		panic(err)
+	}
+
+	return outboundMessage{
+		typ:  websocket.MessageText,
+		data: data,
+	}
 }
 
-func stringsJoin(parts ...string) string {
-	total := 0
-	for _, part := range parts {
-		total += len(part)
+func (c *client) run() {
+	defer func() {
+		c.conn.Close(websocket.StatusNormalClosure, "")
+		c.server.removeClient(c.id)
+	}()
+
+	for {
+		message, ok := c.waitMessage()
+		if !ok {
+			return
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), writeTimeout)
+		err := c.conn.Write(ctx, message.typ, message.data)
+		cancel()
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (c *client) waitMessage() (outboundMessage, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	for len(c.queue) == 0 && !c.closed {
+		c.cond.Wait()
 	}
 
-	builder := make([]byte, 0, total)
-	for _, part := range parts {
-		builder = append(builder, part...)
+	if len(c.queue) == 0 && c.closed {
+		return outboundMessage{}, false
 	}
 
-	return string(builder)
+	message := c.queue[0]
+	copy(c.queue, c.queue[1:])
+	c.queue = c.queue[:len(c.queue)-1]
+	return message, true
+}
+
+func (c *client) pushAccessUnit(
+	message outboundMessage,
+	key bool,
+	normalSnapshot []outboundMessage,
+	normalReady bool,
+	resyncSnapshot []outboundMessage,
+	resyncReady bool,
+	maxQueue int,
+) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.closed {
+		return
+	}
+
+	if !c.ready {
+		if !key {
+			return
+		}
+
+		c.queue = append(c.queue[:0], normalSnapshot...)
+		c.ready = normalReady
+		c.cond.Signal()
+		return
+	}
+
+	if len(c.queue) >= maxQueue {
+		c.queue = append(c.queue[:0], resyncSnapshot...)
+		c.ready = resyncReady
+		c.cond.Signal()
+		return
+	}
+
+	c.queue = append(c.queue, message)
+	c.cond.Signal()
+}
+
+func (c *client) enqueueAndClose(message outboundMessage) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.closed {
+		return
+	}
+
+	c.queue = append(c.queue, message)
+	c.closed = true
+	c.cond.Broadcast()
+}
+
+func (c *client) close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.closed {
+		return
+	}
+
+	c.closed = true
+	c.cond.Broadcast()
 }
